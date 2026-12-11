@@ -1275,13 +1275,6 @@ document.addEventListener('DOMContentLoaded', () => {
         localStorage.setItem(METRICS_CACHE_KEY, JSON.stringify(cached))
       } catch {}
     }
-
-    try {
-      fetch('https://api.counterapi.dev/v1/dr-debug/downloads/up', {
-        method: 'POST',
-        keepalive: true
-      }).catch(() => null)
-    } catch {}
   }
 
   async function initLiveDownloadCounter() {
@@ -1305,7 +1298,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let githubTotal = 0
     let npmTotal = 0
-    let webTotal = 0
+    const webTotal = cached ? cached.web || 0 : 0
     const timeout = 3000
 
     try {
@@ -1340,19 +1333,6 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } catch {
       npmTotal = cached ? cached.npm || 0 : 0
-    }
-
-    try {
-      const ctrl = new AbortController()
-      const t = setTimeout(() => ctrl.abort(), timeout)
-      const res = await fetch('https://api.counterapi.dev/v1/dr-debug/downloads', { signal: ctrl.signal })
-      clearTimeout(t)
-      if (res.ok) {
-        const d = await res.json()
-        webTotal = Number(d.count) || 0
-      }
-    } catch {
-      webTotal = cached ? cached.web || 0 : 0
     }
 
     const newTotal = BASELINE_FLOOR + githubTotal + webTotal

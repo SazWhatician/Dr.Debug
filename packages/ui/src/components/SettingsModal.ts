@@ -94,6 +94,7 @@ export class SettingsModal {
     }
     this.isVisible = true
     this.element.style.display = 'flex'
+    this.refreshDownloadMetrics(true)
   }
 
   public hide(): void {
@@ -398,12 +399,17 @@ export class SettingsModal {
       if (checkUpdateBtn) this.handleCheckUpdate(checkUpdateBtn)
     })
 
+    this.refreshDownloadMetrics(false)
+  }
+
+  private refreshDownloadMetrics(fetchRemote: boolean): void {
     const metricsService = new DownloadMetricsService()
     const cachedMetrics = metricsService.getCachedMetrics()
     const hudDownloads = this.element.querySelector('#dr-debug-hud-downloads') as HTMLElement | null
     if (hudDownloads && cachedMetrics?.total) {
       hudDownloads.textContent = `📥 ${formatDownloadCount(cachedMetrics.total)} Downloads`
     }
+    if (!fetchRemote) return
     metricsService.fetchMetrics().then((metrics) => {
       if (hudDownloads && metrics?.total) {
         hudDownloads.textContent = `📥 ${formatDownloadCount(metrics.total)} Downloads`

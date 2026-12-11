@@ -511,7 +511,15 @@ describe('DrDebugUI (Shadow DOM HUD & Cockpit)', () => {
       ui.destroy()
     })
 
-    it('renders live download count pill in SettingsModal banner', () => {
+    it('renders live download count pill in SettingsModal banner without fetching on initial mount', async () => {
+      localStorage.removeItem('dr_debug_metrics_cache_v2')
+      const originalFetch = global.fetch
+      const fetchSpy = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => []
+      })
+      global.fetch = fetchSpy as any
+
       const ui = new DrDebugUI()
       const shadow = ui.getShadowRoot()
       ui.openCockpit()
@@ -519,6 +527,15 @@ describe('DrDebugUI (Shadow DOM HUD & Cockpit)', () => {
       const pill = shadow.querySelector('#dr-debug-hud-downloads')
       expect(pill).toBeDefined()
       expect(pill?.textContent).toContain('Downloads')
+      expect(fetchSpy).not.toHaveBeenCalled()
+
+      // Opening Settings triggers the lazy download metrics fetch
+      const settingsBtn = shadow.querySelector('#dr-debug-settings-btn') as HTMLButtonElement
+      settingsBtn.click()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(fetchSpy).toHaveBeenCalled()
+
+      global.fetch = originalFetch
       ui.destroy()
     })
 

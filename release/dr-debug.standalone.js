@@ -1389,7 +1389,7 @@ ${arg.stack || ""}`;
         if (isInternalHeader) return true;
       }
       if (!url) return false;
-      return url.includes(":9229/docker") || url.includes(":9229/mcp") || url.includes(":9229/telemetry");
+      return url.includes("localhost:9229/") || url.includes("127.0.0.1:9229/") || url.includes(":9229/docker") || url.includes(":9229/mcp") || url.includes(":9229/telemetry") || url.includes("api.github.com/repos/SazWhatician/Dr.Debug") || url.includes("api.npmjs.org/downloads/point/last-year/@dr-debug/") || url.includes("api.counterapi.dev/v1/dr-debug/") || url.includes("api.counterapi.dev/v2/dr-debug/");
     }
   };
 
@@ -11854,7 +11854,6 @@ ${rawJson}
     async doFetch(cachedFallback) {
       let githubTotal = 0;
       let npmTotal = 0;
-      let webTotal = 0;
       const timeout = 3e3;
       try {
         const controller = new AbortController();
@@ -11892,20 +11891,7 @@ ${rawJson}
       } catch {
         npmTotal = (cachedFallback == null ? void 0 : cachedFallback.npm) || 0;
       }
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeout);
-        const res = await fetch("https://api.counterapi.dev/v1/dr-debug/downloads", {
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-        if (res.ok) {
-          const data = await res.json();
-          webTotal = Number(data.count) || 0;
-        }
-      } catch {
-        webTotal = (cachedFallback == null ? void 0 : cachedFallback.web) || 0;
-      }
+      const webTotal = (cachedFallback == null ? void 0 : cachedFallback.web) || 0;
       const total = BASELINE_FLOOR + githubTotal + webTotal;
       const result = {
         total,
@@ -11931,13 +11917,6 @@ ${rawJson}
           localStorage.setItem(CACHE_KEY, JSON.stringify(cached));
         } catch {
         }
-      }
-      try {
-        fetch("https://api.counterapi.dev/v1/dr-debug/downloads/up", {
-          method: "POST",
-          keepalive: true
-        }).catch(() => null);
-      } catch {
       }
       return nextTotal;
     }
@@ -12000,6 +11979,7 @@ ${rawJson}
       }
       this.isVisible = true;
       this.element.style.display = "flex";
+      this.refreshDownloadMetrics(true);
     }
     hide() {
       this.isVisible = false;
@@ -12285,12 +12265,16 @@ ${rawJson}
       checkUpdateBtn == null ? void 0 : checkUpdateBtn.addEventListener("click", () => {
         if (checkUpdateBtn) this.handleCheckUpdate(checkUpdateBtn);
       });
+      this.refreshDownloadMetrics(false);
+    }
+    refreshDownloadMetrics(fetchRemote) {
       const metricsService = new DownloadMetricsService();
       const cachedMetrics = metricsService.getCachedMetrics();
       const hudDownloads = this.element.querySelector("#dr-debug-hud-downloads");
       if (hudDownloads && (cachedMetrics == null ? void 0 : cachedMetrics.total)) {
         hudDownloads.textContent = `\u{1F4E5} ${formatDownloadCount(cachedMetrics.total)} Downloads`;
       }
+      if (!fetchRemote) return;
       metricsService.fetchMetrics().then((metrics) => {
         if (hudDownloads && (metrics == null ? void 0 : metrics.total)) {
           hudDownloads.textContent = `\u{1F4E5} ${formatDownloadCount(metrics.total)} Downloads`;

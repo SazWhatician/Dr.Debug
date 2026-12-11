@@ -55,7 +55,6 @@ export class DownloadMetricsService {
   private async doFetch(cachedFallback: DownloadMetrics | null): Promise<DownloadMetrics> {
     let githubTotal = 0
     let npmTotal = 0
-    let webTotal = 0
 
     const timeout = 3000
 
@@ -99,21 +98,7 @@ export class DownloadMetricsService {
       npmTotal = cachedFallback?.npm || 0
     }
 
-    // 3. CounterAPI Web Direct Clicks
-    try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), timeout)
-      const res = await fetch('https://api.counterapi.dev/v1/dr-debug/downloads', {
-        signal: controller.signal
-      })
-      clearTimeout(timer)
-      if (res.ok) {
-        const data = await res.json()
-        webTotal = Number(data.count) || 0
-      }
-    } catch {
-      webTotal = cachedFallback?.web || 0
-    }
+    const webTotal = cachedFallback?.web || 0
 
     const total = BASELINE_FLOOR + githubTotal + webTotal
     const result: DownloadMetrics = {
@@ -145,14 +130,6 @@ export class DownloadMetricsService {
         localStorage.setItem(CACHE_KEY, JSON.stringify(cached))
       } catch {}
     }
-
-    // Asynchronously ping CounterAPI increment
-    try {
-      fetch('https://api.counterapi.dev/v1/dr-debug/downloads/up', {
-        method: 'POST',
-        keepalive: true
-      }).catch(() => null)
-    } catch {}
 
     return nextTotal
   }

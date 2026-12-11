@@ -27,8 +27,8 @@ describe('DownloadMetricsService', () => {
     expect(metrics.github).toBe(0)
   })
 
-  it('correctly aggregates GitHub and CounterAPI counts', async () => {
-    vi.spyOn(global, 'fetch').mockImplementation((url: any) => {
+  it('correctly aggregates GitHub Releases and baseline counts without calling CounterAPI', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockImplementation((url: any) => {
       const urlStr = String(url)
       if (urlStr.includes('api.github.com')) {
         return Promise.resolve({
@@ -43,38 +43,31 @@ describe('DownloadMetricsService', () => {
           ]
         } as any)
       }
-      if (urlStr.includes('api.counterapi.dev')) {
-        return Promise.resolve({
-          ok: true,
-          json: async () => ({ count: 100 })
-        } as any)
-      }
       return Promise.reject(new Error('Unknown url'))
     })
 
     const service = new DownloadMetricsService()
     const metrics = await service.fetchMetrics()
 
-    // 500 (gh) + 300 (gh) + 100 (counter) + 4 (baseline) = 904
+    // 500 (gh) + 300 (gh) + 4 (baseline) = 804
     expect(metrics.github).toBe(800)
-    expect(metrics.web).toBe(100)
-    expect(metrics.total).toBe(904)
+    expect(metrics.web).toBe(0)
+    expect(metrics.total).toBe(804)
+    expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('api.counterapi.dev'))).toBe(false)
   })
 
-  it('optimistically increments count on download click', async () => {
+  it('optimistically increments count on download click without calling CounterAPI', async () => {
     const service = new DownloadMetricsService()
     localStorage.setItem(
       'dr_debug_metrics_cache_v2',
       JSON.stringify({ total: 4, github: 0, npm: 0, web: 0, timestamp: Date.now() })
     )
 
-    vi.spyOn(global, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({ count: 1 })
-    } as any)
+    const fetchSpy = vi.spyOn(global, 'fetch')
 
     const newTotal = await service.recordDownloadClick()
     expect(newTotal).toBe(5)
     expect(service.getCachedMetrics()?.total).toBe(5)
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 })

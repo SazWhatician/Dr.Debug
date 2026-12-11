@@ -136,4 +136,19 @@ describe('NetworkInterceptor', () => {
     expect(records.length).toBe(1)
     expect(records[0].url).toBe('https://api.acme.io/data')
   })
+
+  it('bypasses Dr. Debug internal daemon and self-metrics endpoints', async () => {
+    globalThis.fetch = async () => new Response('Gone', { status: 410 })
+
+    interceptor = new NetworkInterceptor(10)
+    interceptor.init()
+
+    await window.fetch('http://localhost:9229/telemetry', { method: 'POST' })
+    await window.fetch('http://127.0.0.1:9229/')
+    await window.fetch('https://api.github.com/repos/SazWhatician/Dr.Debug/releases')
+    await window.fetch('https://api.npmjs.org/downloads/point/last-year/@dr-debug/mcp')
+    await window.fetch('https://api.counterapi.dev/v1/dr-debug/downloads')
+
+    expect(interceptor.getRecords()).toHaveLength(0)
+  })
 })

@@ -438,9 +438,15 @@ export class NetworkInterceptor {
     }
     if (!url) return false
     return (
+      url.includes('localhost:9229/') ||
+      url.includes('127.0.0.1:9229/') ||
       url.includes(':9229/docker') ||
       url.includes(':9229/mcp') ||
-      url.includes(':9229/telemetry')
+      url.includes(':9229/telemetry') ||
+      url.includes('api.github.com/repos/SazWhatician/Dr.Debug') ||
+      url.includes('api.npmjs.org/downloads/point/last-year/@dr-debug/') ||
+      url.includes('api.counterapi.dev/v1/dr-debug/') ||
+      url.includes('api.counterapi.dev/v2/dr-debug/')
     )
   }
 }
