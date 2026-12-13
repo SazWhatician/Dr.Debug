@@ -125,4 +125,26 @@ describe('Extension Core & DevTools Integration', () => {
 
     bridge.destroy()
   })
+
+  it('BackgroundWorker enforces MCP proxy path allowlist and validates active tab ID on command execution', async () => {
+    const worker = new BackgroundWorker()
+
+    const blockedRes = await new Promise<any>((resolve) => {
+      worker.handleMessage(
+        { type: 'DR_DEBUG_MCP_FETCH', payload: { path: '/command-dispatch', init: { method: 'POST', body: {} } } },
+        { tab: { id: 1 } },
+        resolve
+      )
+    })
+    expect(blockedRes).toEqual({ ok: false, error: 'Blocked MCP proxy path' })
+
+    const missingTabRes = await new Promise<any>((resolve) => {
+      worker.handleMessage(
+        { type: 'DR_DEBUG_EXECUTE_MCP_COMMAND', payload: { command: { type: 'EVAL', expression: '1+1' } } },
+        {},
+        resolve
+      )
+    })
+    expect(missingTabRes).toEqual({ ok: false, error: 'Missing active tab ID or command' })
+  })
 })

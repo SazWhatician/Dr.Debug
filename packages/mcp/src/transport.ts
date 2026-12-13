@@ -2,7 +2,7 @@ import { execSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as path from 'node:path'
-import type { BrowserTabTelemetry, MCPRequest, MCPResponse } from './types.js'
+import type { BrowserCommand, BrowserCommandResult, BrowserTabTelemetry, MCPRequest, MCPResponse } from './types.js'
 import type { DockerBridge } from './DockerBridge.js'
 
 export class MCPTransport {
@@ -12,6 +12,21 @@ export class MCPTransport {
   private dockerBridge?: DockerBridge
   private isSharedClient = false
   private syncTimer: NodeJS.Timeout | null = null
+  private commandQueues: Map<string, BrowserCommand[]> = new Map()
+  private commandWaiters: Map<
+    string,
+    { resolve: (cmds: BrowserCommand[]) => void; timer: NodeJS.Timeout }
+  > = new Map()
+  private pendingResults: Map<
+    string,
+    {
+      resolve: (res: BrowserCommandResult) => void
+      reject: (err: Error) => void
+      timer: NodeJS.Timeout
+      tabId: string
+    }
+  > = new Map()
+  private activePollers: Map<string, number> = new Map()
 
   constructor(port = 9229, dockerBridge?: DockerBridge) {
     this.port = port
@@ -20,6 +35,31 @@ export class MCPTransport {
 
   public setDockerBridge(dockerBridge: DockerBridge): void {
     this.dockerBridge = dockerBridge
+  }
+
+  private readJsonBody(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<any> {
+    return new Promise((resolve, reject) => {
+      let size = 0
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        size += buf.length
+        if (size > maxBytes) {
+          req.destroy()
+          reject(new Error('Payload too large'))
+          return
+        }
+        chunks.push(buf)
+      })
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+        } catch (err: any) {
+          reject(new Error(err?.message || 'Invalid JSON'))
+        }
+      })
+      req.on('error', reject)
+    })
   }
 
   public start(
@@ -62,8 +102,9 @@ export class MCPTransport {
                   })
                   onStateUpdate?.(tabId, msg.state)
                 }
+                const hasPendingCommands = (this.commandQueues.get(tabId)?.length || 0) > 0
                 res.writeHead(200, { 'Content-Type': 'application/json' })
-                res.end(JSON.stringify({ status: 'ok', tabId }))
+                res.end(JSON.stringify({ status: 'ok', tabId, hasPendingCommands }))
               } catch (err: any) {
                 res.writeHead(400, { 'Content-Type': 'application/json' })
                 res.end(JSON.stringify({ error: err.message }))
@@ -89,6 +130,108 @@ export class MCPTransport {
           if (req.method === 'GET' && (url === '/sessions' || url === '/sessions/')) {
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify(Array.from(this.sessions.values())))
+            return
+          }
+
+          // 1d. Browser Command Long-Poll (GET /commands?tabId=...&wait=15000)
+          if (req.method === 'GET' && url.startsWith('/commands')) {
+            const parsedUrl = new URL(url, `http://127.0.0.1:${this.port}`)
+            const tabId = parsedUrl.searchParams.get('tabId')
+            if (!tabId) {
+              res.writeHead(400, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ error: 'Missing tabId query param' }))
+              return
+            }
+
+            const waitMs = Math.max(0, Math.min(25000, parseInt(parsedUrl.searchParams.get('wait') || '15000', 10) || 0))
+            this.activePollers.set(tabId, Date.now())
+            const existingSession = this.sessions.get(tabId)
+            if (existingSession) existingSession.lastSeen = Date.now()
+
+            const queued = this.commandQueues.get(tabId)
+            if (queued && queued.length > 0) {
+              this.commandQueues.delete(tabId)
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ commands: queued }))
+              return
+            }
+
+            if (waitMs === 0) {
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ commands: [] }))
+              return
+            }
+
+            // Supersede any stale open poll for the same tab
+            const prevWaiter = this.commandWaiters.get(tabId)
+            if (prevWaiter) {
+              clearTimeout(prevWaiter.timer)
+              this.commandWaiters.delete(tabId)
+              prevWaiter.resolve([])
+            }
+
+            let settled = false
+            const finish = (commands: BrowserCommand[]) => {
+              if (settled) return
+              settled = true
+              const current = this.commandWaiters.get(tabId)
+              if (current?.resolve === finish) {
+                clearTimeout(current.timer)
+                this.commandWaiters.delete(tabId)
+              }
+              if (!res.writableEnded) {
+                res.writeHead(200, { 'Content-Type': 'application/json' })
+                res.end(JSON.stringify({ commands }))
+              }
+            }
+
+            const timer = setTimeout(() => finish([]), waitMs)
+            this.commandWaiters.set(tabId, { resolve: finish, timer })
+            req.on('close', () => finish([]))
+            return
+          }
+
+          // 1e. Browser Command Result Callback (POST /command-result)
+          if (req.method === 'POST' && url.startsWith('/command-result')) {
+            try {
+              const result = (await this.readJsonBody(req)) as BrowserCommandResult
+              if (!result?.commandId) {
+                res.writeHead(400, { 'Content-Type': 'application/json' })
+                res.end(JSON.stringify({ error: 'Missing commandId' }))
+                return
+              }
+              const pending = this.pendingResults.get(result.commandId)
+              if (pending) {
+                clearTimeout(pending.timer)
+                this.pendingResults.delete(result.commandId)
+                pending.resolve(result)
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ status: 'ok', matched: Boolean(pending) }))
+            } catch (err: any) {
+              res.writeHead(400, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ error: err?.message || 'Invalid result payload' }))
+            }
+            return
+          }
+
+          // 1f. Internal Shared-Client Command Relay (POST /command-dispatch)
+          if (req.method === 'POST' && url.startsWith('/command-dispatch')) {
+            // Block browser-originated requests; only local MCP clients without Origin may dispatch
+            if (req.headers.origin) {
+              res.writeHead(403, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ error: 'Browser-origin command dispatch is forbidden' }))
+              return
+            }
+            try {
+              const body = await this.readJsonBody(req)
+              const result = await this.sendCommandToBrowser(body.command, body.targetTabId)
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify(result))
+            } catch (err: any) {
+              res.writeHead(500, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ ok: false, error: err?.message || 'Dispatch failed' }))
+            }
             return
           }
 
@@ -255,7 +398,7 @@ export class MCPTransport {
           reject(err)
         })
 
-        this.server.listen(this.port, () => {
+        this.server.listen(this.port, '127.0.0.1', () => {
           resolve()
         })
       } catch (err) {
@@ -264,12 +407,98 @@ export class MCPTransport {
     })
   }
 
-  public async sendCommandToBrowser(command: any, targetTabId?: string): Promise<any> {
-    const session = targetTabId ? this.sessions.get(targetTabId) : Array.from(this.sessions.values())[0]
-    if (!session) {
-      throw new Error('No active Dr. Debug browser tab connected to execute script. Open your application with Dr. Debug to evaluate.')
+  private resolveTargetSession(targetTabId?: string): BrowserTabTelemetry | undefined {
+    const now = Date.now()
+    if (targetTabId) {
+      return this.sessions.get(targetTabId)
     }
-    return { status: 'acknowledged', tabId: session.tabId, note: 'Command dispatched to active browser tab' }
+    const candidates = Array.from(this.sessions.values()).filter((s) => now - s.lastSeen < 60_000)
+    if (candidates.length === 0) return undefined
+
+    candidates.sort((a, b) => {
+      const aPolling = now - (this.activePollers.get(a.tabId) || 0) < 35_000 ? 1 : 0
+      const bPolling = now - (this.activePollers.get(b.tabId) || 0) < 35_000 ? 1 : 0
+      if (aPolling !== bPolling) return bPolling - aPolling
+      return b.lastSeen - a.lastSeen
+    })
+    return candidates[0]
+  }
+
+  public async sendCommandToBrowser(command: any, targetTabId?: string): Promise<BrowserCommandResult> {
+    const timeoutMs = Math.max(1000, Math.min(60_000, Number(command?.timeoutMs) || 15_000))
+
+    // Multi-session shared client: forward execution to the primary daemon owning this.port
+    if (this.isSharedClient) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), timeoutMs + 3000)
+      try {
+        const res = await fetch(`http://127.0.0.1:${this.port}/command-dispatch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command, targetTabId }),
+          signal: controller.signal
+        })
+        const data: any = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          throw new Error(data?.error || `Shared daemon dispatch failed (HTTP ${res.status})`)
+        }
+        return data as BrowserCommandResult
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    const session = this.resolveTargetSession(targetTabId)
+    if (!session) {
+      throw new Error(
+        targetTabId
+          ? `Dr. Debug tab "${targetTabId}" is not connected.`
+          : 'No active Dr. Debug browser tab connected to execute script. Open your application with Dr. Debug active.'
+      )
+    }
+
+    const commandId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const normalized: BrowserCommand = {
+      commandId,
+      tabId: session.tabId,
+      type: command?.type || 'EVAL',
+      code: typeof command === 'string' ? command : command?.code ?? command?.script ?? command?.expression,
+      expression: command?.expression,
+      selector: command?.selector,
+      timeoutMs,
+      createdAt: Date.now()
+    }
+
+    return new Promise<BrowserCommandResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingResults.delete(commandId)
+        const q = this.commandQueues.get(session.tabId)
+        if (q) {
+          const remaining = q.filter((item) => item.commandId !== commandId)
+          if (remaining.length > 0) this.commandQueues.set(session.tabId, remaining)
+          else this.commandQueues.delete(session.tabId)
+        }
+        const lastPoll = this.activePollers.get(session.tabId)
+        const pollHint = lastPoll
+          ? `Last command poll was ${Math.round((Date.now() - lastPoll) / 1000)}s ago.`
+          : 'Tab has not opened the /commands channel (update extension/SDK or check CSP).'
+        reject(new Error(`Browser command timed out after ${timeoutMs}ms on tab ${session.tabId}. ${pollHint}`))
+      }, timeoutMs)
+
+      this.pendingResults.set(commandId, { resolve, reject, timer, tabId: session.tabId })
+
+      const waiter = this.commandWaiters.get(session.tabId)
+      if (waiter) {
+        clearTimeout(waiter.timer)
+        this.commandWaiters.delete(session.tabId)
+        waiter.resolve([normalized])
+      } else {
+        const queue = this.commandQueues.get(session.tabId) || []
+        if (queue.length >= 25) queue.shift()
+        queue.push(normalized)
+        this.commandQueues.set(session.tabId, queue)
+      }
+    })
   }
 
   public async handleLocalExtensionUpdate(): Promise<{ status: string; message: string }> {
@@ -333,6 +562,17 @@ export class MCPTransport {
   }
 
   public stop(): Promise<void> {
+    for (const waiter of this.commandWaiters.values()) {
+      clearTimeout(waiter.timer)
+      waiter.resolve([])
+    }
+    this.commandWaiters.clear()
+    for (const pending of this.pendingResults.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error('MCP transport stopped'))
+    }
+    this.pendingResults.clear()
+    this.commandQueues.clear()
     if (this.syncTimer) {
       clearInterval(this.syncTimer)
       this.syncTimer = null

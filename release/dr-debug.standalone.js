@@ -22485,6 +22485,8 @@ Direction: ${finding.remediation}`
     mcpSocket;
     mcpTabId;
     mcpSyncInterval;
+    mcpPollActive = false;
+    mcpPollAbort;
     syncInterval;
     lastInvestigation = null;
     /**
@@ -22792,6 +22794,32 @@ Direction: ${finding.remediation}`
         this.isAutoInvestigating = false;
       }
     }
+    getMcpTabId() {
+      return this.mcpTabId;
+    }
+    async mcpFetch(port, path, init = {}) {
+      if (this.options.mcpProxyFetch) {
+        return await this.options.mcpProxyFetch(path, init);
+      }
+      const controller = new AbortController();
+      const timeoutMs = init.timeoutMs ?? 3e3;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      if (path.startsWith("/commands")) {
+        this.mcpPollAbort = controller;
+      }
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method: init.method || "GET",
+          headers: init.body !== void 0 ? { "Content-Type": "application/json" } : void 0,
+          body: init.body !== void 0 ? JSON.stringify(init.body) : void 0,
+          signal: controller.signal
+        });
+        if (!res.ok) return null;
+        return await res.json().catch(() => null);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     connectToMCPBridge(port = 9229) {
       if (typeof window === "undefined") return;
       const tabId = this.mcpTabId || `tab_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -22812,13 +22840,7 @@ Direction: ${finding.remediation}`
               interactionsHuman: this.controller.getInteractionReplayHuman()
             }
           };
-          await fetch(`http://localhost:${port}/telemetry`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-            signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(2e3) : void 0
-          }).catch(() => {
-          });
+          await this.mcpFetch(port, "/telemetry", { method: "POST", body: payload, timeoutMs: 2500 }).catch(() => null);
         } catch {
         }
       };
@@ -22828,14 +22850,166 @@ Direction: ${finding.remediation}`
           void syncTelemetry();
         }, 3e3);
       }
+      if (!this.mcpPollActive) {
+        this.mcpPollActive = true;
+        void this.runMCPCommandLoop(port, tabId);
+      }
       try {
-        window.addEventListener("error", () => {
-          setTimeout(() => void syncTelemetry(), 100);
-        });
-        window.addEventListener("unhandledrejection", () => {
-          setTimeout(() => void syncTelemetry(), 100);
-        });
+        window.addEventListener("error", () => setTimeout(() => void syncTelemetry(), 100));
+        window.addEventListener("unhandledrejection", () => setTimeout(() => void syncTelemetry(), 100));
       } catch {
+      }
+    }
+    async runMCPCommandLoop(port, tabId) {
+      let backoffMs = 0;
+      while (this.mcpPollActive) {
+        if (backoffMs > 0) {
+          await new Promise((r) => setTimeout(r, backoffMs));
+          if (!this.mcpPollActive) break;
+        }
+        try {
+          const data = await this.mcpFetch(
+            port,
+            `/commands?tabId=${encodeURIComponent(tabId)}&wait=15000`,
+            { method: "GET", timeoutMs: 2e4 }
+          );
+          if (!this.mcpPollActive) break;
+          if (!data) {
+            backoffMs = backoffMs ? Math.min(backoffMs * 2, 8e3) : 1500;
+            continue;
+          }
+          backoffMs = 0;
+          const commands = Array.isArray(data.commands) ? data.commands : [];
+          for (const cmd of commands) {
+            const startedAt = Date.now();
+            let resultPayload;
+            try {
+              const execRes = this.options.onExecuteMCPCommand ? await this.options.onExecuteMCPCommand(cmd) : await this.executeLocalCommand(cmd);
+              resultPayload = {
+                commandId: cmd.commandId,
+                tabId,
+                ok: (execRes == null ? void 0 : execRes.ok) !== false,
+                result: (execRes == null ? void 0 : execRes.ok) === false ? void 0 : execRes == null ? void 0 : execRes.result,
+                error: (execRes == null ? void 0 : execRes.ok) === false ? execRes == null ? void 0 : execRes.error : void 0,
+                executionMode: (execRes == null ? void 0 : execRes.executionMode) || "page-eval",
+                durationMs: Date.now() - startedAt
+              };
+            } catch (err) {
+              resultPayload = {
+                commandId: cmd.commandId,
+                tabId,
+                ok: false,
+                error: (err == null ? void 0 : err.message) || String(err),
+                durationMs: Date.now() - startedAt
+              };
+            }
+            await this.mcpFetch(port, "/command-result", {
+              method: "POST",
+              body: resultPayload,
+              timeoutMs: 4e3
+            }).catch(() => null);
+          }
+        } catch {
+          if (!this.mcpPollActive) break;
+          backoffMs = backoffMs ? Math.min(backoffMs * 2, 8e3) : 1500;
+        }
+      }
+    }
+    async executeLocalCommand(cmd) {
+      const safeSerialize = (val, depth = 0, seen = /* @__PURE__ */ new WeakSet()) => {
+        if (val === null || val === void 0) return val;
+        const t = typeof val;
+        if (t === "string" || t === "number" || t === "boolean") return val;
+        if (t === "bigint") return `${val.toString()}n`;
+        if (t === "symbol" || t === "function") return `[${t}: ${val.name || "anonymous"}]`;
+        if (val instanceof Error) return { name: val.name, message: val.message, stack: val.stack };
+        if (typeof Element !== "undefined" && val instanceof Element) {
+          return {
+            tag: val.tagName.toLowerCase(),
+            id: val.id || void 0,
+            className: typeof val.className === "string" ? val.className : void 0,
+            text: (val.textContent || "").trim().slice(0, 200)
+          };
+        }
+        if (depth >= 4) return `[MaxDepth ${Object.prototype.toString.call(val)}]`;
+        if (typeof val === "object") {
+          if (seen.has(val)) return "[Circular]";
+          seen.add(val);
+          if (Array.isArray(val)) return val.slice(0, 50).map((item) => safeSerialize(item, depth + 1, seen));
+          const out = {};
+          for (const key of Object.keys(val).slice(0, 50)) {
+            try {
+              out[key] = safeSerialize(val[key], depth + 1, seen);
+            } catch (e) {
+              out[key] = `[Unreadable: ${(e == null ? void 0 : e.message) || "error"}]`;
+            }
+          }
+          return out;
+        }
+        return String(val);
+      };
+      const runCspSafeInspector = (rawExpr) => {
+        const expr = rawExpr.trim();
+        const qsMatch = expr.match(/^document\.(querySelector|querySelectorAll)\(\s*(['"`])(.+?)\2\s*\)$/);
+        if (qsMatch) {
+          const [, method, , selector] = qsMatch;
+          const found = method === "querySelector" ? document.querySelector(selector) : Array.from(document.querySelectorAll(selector)).slice(0, 30);
+          return { matched: true, value: safeSerialize(found) };
+        }
+        if (/^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*|\[\d+\])*$/.test(expr)) {
+          const tokens = expr.replace(/^(window|globalThis)\./, "").split(/\.|\[(\d+)\]/).filter(Boolean);
+          let cur = window;
+          for (const tok of tokens) {
+            if (cur == null) break;
+            cur = cur[tok];
+          }
+          return { matched: true, value: safeSerialize(cur) };
+        }
+        return { matched: false };
+      };
+      if (cmd.type === "GET_STATE") {
+        return { ok: true, result: this.controller.getSnapshot(), executionMode: "csp-safe-inspector" };
+      }
+      if (cmd.type === "QUERY_DOM" && cmd.selector) {
+        const nodes = Array.from(document.querySelectorAll(cmd.selector)).slice(0, 30);
+        return { ok: true, result: safeSerialize(nodes), executionMode: "csp-safe-inspector" };
+      }
+      const code = String(cmd.code || cmd.expression || "").trim();
+      if (cmd.type === "INSPECT" || /^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*|\[\d+\])*$/.test(code)) {
+        const inspected = runCspSafeInspector(code);
+        if (inspected.matched) {
+          return { ok: true, result: inspected.value, executionMode: "csp-safe-inspector" };
+        }
+      }
+      try {
+        const AsyncFunction = Object.getPrototypeOf(async function() {
+        }).constructor;
+        let fn;
+        try {
+          fn = new AsyncFunction(`return (${code})`);
+        } catch {
+          fn = new AsyncFunction(code);
+        }
+        const raw = await fn();
+        return { ok: true, result: safeSerialize(raw), executionMode: "page-eval" };
+      } catch (err) {
+        const msg = (err == null ? void 0 : err.message) || String(err);
+        if (/EvalError|Content Security Policy|unsafe-eval/i.test(msg)) {
+          const fallback = runCspSafeInspector(code);
+          if (fallback.matched) {
+            return { ok: true, result: fallback.value, executionMode: "csp-safe-inspector" };
+          }
+          return {
+            ok: false,
+            error: `Page CSP blocks arbitrary eval (${msg}). Use type: "QUERY_DOM", "GET_STATE", or a dot-path expression with type: "INSPECT".`,
+            executionMode: "csp-safe-inspector"
+          };
+        }
+        return {
+          ok: false,
+          error: msg,
+          executionMode: "page-eval"
+        };
       }
     }
     peekEasterEgg(character) {
@@ -22843,7 +23017,7 @@ Direction: ${finding.remediation}`
       (_b = (_a = this.ui) == null ? void 0 : _a.getPixelEasterEgg()) == null ? void 0 : _b.peek(character, true);
     }
     destroy() {
-      var _a;
+      var _a, _b;
       if (_DrDebug.globalInstance === this) {
         _DrDebug.globalInstance = void 0;
       }
@@ -22858,12 +23032,15 @@ Direction: ${finding.remediation}`
         clearInterval(this.mcpSyncInterval);
         this.mcpSyncInterval = void 0;
       }
+      this.mcpPollActive = false;
+      (_a = this.mcpPollAbort) == null ? void 0 : _a.abort();
+      this.mcpPollAbort = void 0;
       if (this.mcpSocket) {
         this.mcpSocket.close();
         this.mcpSocket = void 0;
       }
       this.controller.destroy();
-      (_a = this.ui) == null ? void 0 : _a.destroy();
+      (_b = this.ui) == null ? void 0 : _b.destroy();
     }
   };
   __publicField(_DrDebug, "globalInstance");

@@ -20,6 +20,8 @@ export type BridgeOp =
   | 'TEST_CONNECTION'
   | 'GET_DOCKER_STATE'
   | 'DOCKER_FETCH'
+  | 'MCP_FETCH'
+  | 'EXECUTE_MCP_COMMAND'
 
 export interface BridgeRequest {
   source: typeof REQ

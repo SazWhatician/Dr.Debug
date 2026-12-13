@@ -231,8 +231,14 @@ export class MCPToolManager {
 
     if (name === 'drdebug_execute_script') {
       try {
-        const res = await sendCommand({ type: 'EVAL_SCRIPT', expression: args.expression }, args.tabId)
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] }
+        const res = await sendCommand(
+          { type: args?.type || 'EVAL', expression: args.expression, selector: args?.selector },
+          args.tabId
+        )
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          ...(res?.ok === false ? { isError: true } : {})
+        }
       } catch (err: any) {
         return { content: [{ type: 'text', text: `Failed to evaluate in browser: ${err.message}` }], isError: true }
       }

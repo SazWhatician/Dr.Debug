@@ -151,7 +151,12 @@ export class DrDebugMCPServer {
       'Evaluates a JavaScript expression in the live browser tab and returns the serialized result.',
       {
         expression: z.string().describe('JavaScript code expression to evaluate in the connected browser tab.'),
-        tabId: z.string().optional().describe('Optional target tab ID.')
+        tabId: z.string().optional().describe('Optional target tab ID.'),
+        type: z
+          .enum(['EVAL', 'INSPECT', 'QUERY_DOM', 'GET_STATE'])
+          .optional()
+          .describe('Optional execution mode (defaults to EVAL; use INSPECT/QUERY_DOM/GET_STATE on strict CSP pages).'),
+        selector: z.string().optional().describe('Optional CSS selector when type is QUERY_DOM.')
       },
       async (args) => {
         return MCPToolManager.callTool(

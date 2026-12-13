@@ -31,6 +31,11 @@ export interface DrDebugOptions {
   enableMCP?: boolean
   enableDocker?: boolean
   mcpPort?: number
+  mcpProxyFetch?: (
+    path: string,
+    init?: { method?: string; body?: any; timeoutMs?: number }
+  ) => Promise<any>
+  onExecuteMCPCommand?: (command: any) => Promise<any>
   onSaveSettings?: (settings: any) => void
   onTestConnection?: (settings: any) => Promise<{ success: boolean; message: string }>
 }
@@ -46,6 +51,8 @@ export class DrDebug {
   private mcpSocket?: WebSocket
   private mcpTabId?: string
   private mcpSyncInterval?: any
+  private mcpPollActive = false
+  private mcpPollAbort?: AbortController
   private syncInterval?: any
   private lastInvestigation: InvestigationResult | null = null
 
@@ -414,6 +421,40 @@ export class DrDebug {
     }
   }
 
+  public getMcpTabId(): string | undefined {
+    return this.mcpTabId
+  }
+
+  private async mcpFetch(
+    port: number,
+    path: string,
+    init: { method?: string; body?: any; timeoutMs?: number } = {}
+  ): Promise<any> {
+    if (this.options.mcpProxyFetch) {
+      return await this.options.mcpProxyFetch(path, init)
+    }
+
+    const controller = new AbortController()
+    const timeoutMs = init.timeoutMs ?? 3000
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    if (path.startsWith('/commands')) {
+      this.mcpPollAbort = controller
+    }
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method: init.method || 'GET',
+        headers: init.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+        signal: controller.signal
+      })
+      if (!res.ok) return null
+      return await res.json().catch(() => null)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   private connectToMCPBridge(port = 9229): void {
     if (typeof window === 'undefined') return
     const tabId = this.mcpTabId || `tab_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
@@ -435,40 +476,199 @@ export class DrDebug {
             interactionsHuman: this.controller.getInteractionReplayHuman()
           }
         }
-
-        await fetch(`http://localhost:${port}/telemetry`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: typeof AbortSignal !== 'undefined' && (AbortSignal as any).timeout ? (AbortSignal as any).timeout(2000) : undefined
-        }).catch(() => {
-          // MCP daemon may be offline; silently ignore
-        })
+        await this.mcpFetch(port, '/telemetry', { method: 'POST', body: payload, timeoutMs: 2500 }).catch(() => null)
       } catch {
         // MCP bridge is optional
       }
     }
 
-    // 1. Initial push
     void syncTelemetry()
 
-    // 2. Throttled periodic telemetry sync (every 3 seconds)
     if (!this.mcpSyncInterval) {
       this.mcpSyncInterval = setInterval(() => {
         void syncTelemetry()
       }, 3000)
     }
 
-    // 3. Immediate sync on runtime errors or unhandled rejections
+    if (!this.mcpPollActive) {
+      this.mcpPollActive = true
+      void this.runMCPCommandLoop(port, tabId)
+    }
+
     try {
-      window.addEventListener('error', () => {
-        setTimeout(() => void syncTelemetry(), 100)
-      })
-      window.addEventListener('unhandledrejection', () => {
-        setTimeout(() => void syncTelemetry(), 100)
-      })
+      window.addEventListener('error', () => setTimeout(() => void syncTelemetry(), 100))
+      window.addEventListener('unhandledrejection', () => setTimeout(() => void syncTelemetry(), 100))
     } catch {
       // Ignore in non-browser environments
+    }
+  }
+
+  private async runMCPCommandLoop(port: number, tabId: string): Promise<void> {
+    let backoffMs = 0
+    while (this.mcpPollActive) {
+      if (backoffMs > 0) {
+        await new Promise((r) => setTimeout(r, backoffMs))
+        if (!this.mcpPollActive) break
+      }
+
+      try {
+        const data = await this.mcpFetch(
+          port,
+          `/commands?tabId=${encodeURIComponent(tabId)}&wait=15000`,
+          { method: 'GET', timeoutMs: 20000 }
+        )
+
+        if (!this.mcpPollActive) break
+
+        if (!data) {
+          backoffMs = backoffMs ? Math.min(backoffMs * 2, 8000) : 1500
+          continue
+        }
+
+        backoffMs = 0
+        const commands: any[] = Array.isArray(data.commands) ? data.commands : []
+        for (const cmd of commands) {
+          const startedAt = Date.now()
+          let resultPayload: any
+          try {
+            const execRes = this.options.onExecuteMCPCommand
+              ? await this.options.onExecuteMCPCommand(cmd)
+              : await this.executeLocalCommand(cmd)
+
+            resultPayload = {
+              commandId: cmd.commandId,
+              tabId,
+              ok: execRes?.ok !== false,
+              result: execRes?.ok === false ? undefined : execRes?.result,
+              error: execRes?.ok === false ? execRes?.error : undefined,
+              executionMode: execRes?.executionMode || 'page-eval',
+              durationMs: Date.now() - startedAt
+            }
+          } catch (err: any) {
+            resultPayload = {
+              commandId: cmd.commandId,
+              tabId,
+              ok: false,
+              error: err?.message || String(err),
+              durationMs: Date.now() - startedAt
+            }
+          }
+
+          await this.mcpFetch(port, '/command-result', {
+            method: 'POST',
+            body: resultPayload,
+            timeoutMs: 4000
+          }).catch(() => null)
+        }
+      } catch {
+        if (!this.mcpPollActive) break
+        backoffMs = backoffMs ? Math.min(backoffMs * 2, 8000) : 1500
+      }
+    }
+  }
+
+  private async executeLocalCommand(cmd: any): Promise<{ ok: boolean; result?: any; error?: string; executionMode: string }> {
+    const safeSerialize = (val: any, depth = 0, seen = new WeakSet()): any => {
+      if (val === null || val === undefined) return val
+      const t = typeof val
+      if (t === 'string' || t === 'number' || t === 'boolean') return val
+      if (t === 'bigint') return `${val.toString()}n`
+      if (t === 'symbol' || t === 'function') return `[${t}: ${val.name || 'anonymous'}]`
+      if (val instanceof Error) return { name: val.name, message: val.message, stack: val.stack }
+      if (typeof Element !== 'undefined' && val instanceof Element) {
+        return {
+          tag: val.tagName.toLowerCase(),
+          id: val.id || undefined,
+          className: typeof val.className === 'string' ? val.className : undefined,
+          text: (val.textContent || '').trim().slice(0, 200)
+        }
+      }
+      if (depth >= 4) return `[MaxDepth ${Object.prototype.toString.call(val)}]`
+      if (typeof val === 'object') {
+        if (seen.has(val)) return '[Circular]'
+        seen.add(val)
+        if (Array.isArray(val)) return val.slice(0, 50).map((item) => safeSerialize(item, depth + 1, seen))
+        const out: Record<string, any> = {}
+        for (const key of Object.keys(val).slice(0, 50)) {
+          try {
+            out[key] = safeSerialize(val[key], depth + 1, seen)
+          } catch (e: any) {
+            out[key] = `[Unreadable: ${e?.message || 'error'}]`
+          }
+        }
+        return out
+      }
+      return String(val)
+    }
+
+    const runCspSafeInspector = (rawExpr: string): { matched: boolean; value?: any } => {
+      const expr = rawExpr.trim()
+      const qsMatch = expr.match(/^document\.(querySelector|querySelectorAll)\(\s*(['"`])(.+?)\2\s*\)$/)
+      if (qsMatch) {
+        const [, method, , selector] = qsMatch
+        const found =
+          method === 'querySelector'
+            ? document.querySelector(selector)
+            : Array.from(document.querySelectorAll(selector)).slice(0, 30)
+        return { matched: true, value: safeSerialize(found) }
+      }
+      if (/^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*|\[\d+\])*$/.test(expr)) {
+        const tokens = expr.replace(/^(window|globalThis)\./, '').split(/\.|\[(\d+)\]/).filter(Boolean)
+        let cur: any = window
+        for (const tok of tokens) {
+          if (cur == null) break
+          cur = cur[tok]
+        }
+        return { matched: true, value: safeSerialize(cur) }
+      }
+      return { matched: false }
+    }
+
+    if (cmd.type === 'GET_STATE') {
+      return { ok: true, result: this.controller.getSnapshot(), executionMode: 'csp-safe-inspector' }
+    }
+
+    if (cmd.type === 'QUERY_DOM' && cmd.selector) {
+      const nodes = Array.from(document.querySelectorAll(cmd.selector)).slice(0, 30)
+      return { ok: true, result: safeSerialize(nodes), executionMode: 'csp-safe-inspector' }
+    }
+
+    const code = String(cmd.code || cmd.expression || '').trim()
+    if (cmd.type === 'INSPECT' || /^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*|\[\d+\])*$/.test(code)) {
+      const inspected = runCspSafeInspector(code)
+      if (inspected.matched) {
+        return { ok: true, result: inspected.value, executionMode: 'csp-safe-inspector' }
+      }
+    }
+
+    try {
+      const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+      let fn: Function
+      try {
+        fn = new AsyncFunction(`return (${code})`)
+      } catch {
+        fn = new AsyncFunction(code)
+      }
+      const raw = await fn()
+      return { ok: true, result: safeSerialize(raw), executionMode: 'page-eval' }
+    } catch (err: any) {
+      const msg = err?.message || String(err)
+      if (/EvalError|Content Security Policy|unsafe-eval/i.test(msg)) {
+        const fallback = runCspSafeInspector(code)
+        if (fallback.matched) {
+          return { ok: true, result: fallback.value, executionMode: 'csp-safe-inspector' }
+        }
+        return {
+          ok: false,
+          error: `Page CSP blocks arbitrary eval (${msg}). Use type: "QUERY_DOM", "GET_STATE", or a dot-path expression with type: "INSPECT".`,
+          executionMode: 'csp-safe-inspector'
+        }
+      }
+      return {
+        ok: false,
+        error: msg,
+        executionMode: 'page-eval'
+      }
     }
   }
 
@@ -491,6 +691,9 @@ export class DrDebug {
       clearInterval(this.mcpSyncInterval)
       this.mcpSyncInterval = undefined
     }
+    this.mcpPollActive = false
+    this.mcpPollAbort?.abort()
+    this.mcpPollAbort = undefined
     if (this.mcpSocket) {
       this.mcpSocket.close()
       this.mcpSocket = undefined

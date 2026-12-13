@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it } from 'vitest'
@@ -151,5 +152,84 @@ describe('DrDebugMCPServer (Model Context Protocol Daemon & Tools)', () => {
 
     await client.close()
     await server.stop()
+  })
+
+  it('dispatches commands over HTTP long-poll, relays shared-client calls, resolves active tabs, and blocks browser Origin on /command-dispatch', async () => {
+    const port = 9311
+    const primary = new DrDebugMCPServer({ port })
+    await primary.start()
+
+    const secondary = new DrDebugMCPServer({ port })
+    await secondary.start()
+
+    try {
+      // Register two tabs: tab_stale (not polling) and tab_active (actively polling)
+      await fetch(`http://127.0.0.1:${port}/telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tabId: 'tab_stale',
+          state: { pageContext: { url: 'http://localhost:3000/stale', title: 'Stale' } }
+        })
+      })
+      await fetch(`http://127.0.0.1:${port}/telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tabId: 'tab_active',
+          state: { pageContext: { url: 'http://localhost:3000/active', title: 'Active' } }
+        })
+      })
+
+      // Browser-originated request to /command-dispatch must be rejected with 403
+      const forbiddenRes = await fetch(`http://127.0.0.1:${port}/command-dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ command: { type: 'EVAL', expression: 'document.title' } })
+      })
+      expect(forbiddenRes.status).toBe(403)
+
+      // Simulated browser poller on tab_active
+      const pollLoop = (async () => {
+        const pollRes = await fetch(`http://127.0.0.1:${port}/commands?tabId=tab_active&wait=5000`)
+        const pollData: any = await pollRes.json()
+        expect(pollData.commands).toHaveLength(1)
+        const cmd = pollData.commands[0]
+        expect(cmd.tabId).toBe('tab_active')
+
+        await fetch(`http://127.0.0.1:${port}/command-result`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            commandId: cmd.commandId,
+            tabId: cmd.tabId,
+            ok: true,
+            result: 'Active Page Title',
+            executionMode: 'scripting-main'
+          })
+        })
+      })()
+
+      // Give poll a moment to register tab_active as active poller
+      await new Promise((r) => setTimeout(r, 30))
+
+      // Secondary (shared-client) MCP instance dispatches via /command-dispatch to primary
+      const [, result] = await Promise.all([
+        pollLoop,
+        secondary.getTransport().sendCommandToBrowser({
+          type: 'EVAL',
+          expression: 'document.title',
+          timeoutMs: 4000
+        })
+      ])
+
+      expect(result.ok).toBe(true)
+      expect(result.tabId).toBe('tab_active')
+      expect(result.result).toBe('Active Page Title')
+      expect(result.executionMode).toBe('scripting-main')
+    } finally {
+      await secondary.stop()
+      await primary.stop()
+    }
   })
 })

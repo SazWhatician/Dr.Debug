@@ -112,4 +112,92 @@ describe('DrDebug (Master Integration Suite)', () => {
 
     doctor.destroy()
   })
+
+  it('executes MCP browser commands via runMCPCommandLoop with async, circular, DOM, BigInt, and CSP-safe handling', async () => {
+    document.body.innerHTML = '<header id="hero-header">Dr Debug Header</header>'
+    const postedResults: any[] = []
+    let commandQueue: any[] = [
+      {
+        commandId: 'cmd_async_circ',
+        type: 'EVAL',
+        expression: '(() => { const o = { big: 42n, el: document.getElementById("hero-header") }; o.self = o; return o })()'
+      },
+      {
+        commandId: 'cmd_promise',
+        type: 'EVAL',
+        expression: 'Promise.resolve({ ok: true, count: 3n })'
+      },
+      {
+        commandId: 'cmd_inspect',
+        type: 'INSPECT',
+        expression: 'document.title'
+      },
+      {
+        commandId: 'cmd_dom',
+        type: 'QUERY_DOM',
+        selector: '#hero-header'
+      }
+    ]
+
+    let deliveredBatch = false
+    const doctor = new DrDebug({
+      enableUI: false,
+      enableDocker: false,
+      mcpProxyFetch: async (path, init) => {
+        if (path.startsWith('/commands')) {
+          if (!deliveredBatch) {
+            deliveredBatch = true
+            const batch = commandQueue
+            commandQueue = []
+            return { commands: batch }
+          }
+          await new Promise((r) => setTimeout(r, 20))
+          return { commands: [] }
+        }
+        if (path === '/command-result' && init?.body) {
+          postedResults.push(init.body)
+        }
+        return { status: 'ok' }
+      }
+    })
+
+    // Replace first expression with valid JS (not TS type annotation)
+    // Wait until all 4 command results are posted
+    const deadline = Date.now() + 2000
+    while (postedResults.length < 4 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    doctor.destroy()
+
+    expect(postedResults).toHaveLength(4)
+    expect(postedResults[0]).toMatchObject({
+      commandId: 'cmd_async_circ',
+      ok: true,
+      result: {
+        big: '42n',
+        self: '[Circular]',
+        el: { tag: 'header', id: 'hero-header', text: 'Dr Debug Header' }
+      }
+    })
+    expect(postedResults[1]).toMatchObject({
+      commandId: 'cmd_promise',
+      ok: true,
+      result: { ok: true, count: '3n' }
+    })
+    expect(postedResults[2]).toMatchObject({
+      commandId: 'cmd_inspect',
+      ok: true,
+      executionMode: 'csp-safe-inspector'
+    })
+    expect(postedResults[3]).toMatchObject({
+      commandId: 'cmd_dom',
+      ok: true,
+      executionMode: 'csp-safe-inspector'
+    })
+    expect(postedResults[3].result[0]).toMatchObject({
+      tag: 'header',
+      id: 'hero-header',
+      text: 'Dr Debug Header'
+    })
+  })
 })

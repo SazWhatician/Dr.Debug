@@ -84,6 +84,20 @@ window.addEventListener('message', async (event: MessageEvent) => {
         break
       }
 
+      case 'MCP_FETCH': {
+        const res = await askWorker('DR_DEBUG_MCP_FETCH', msg.payload)
+        if (res?.ok === false) respond(msg.id, false, undefined, res.error)
+        else respond(msg.id, true, res?.result ?? null)
+        break
+      }
+
+      case 'EXECUTE_MCP_COMMAND': {
+        const res = await askWorker('DR_DEBUG_EXECUTE_MCP_COMMAND', msg.payload)
+        if (res?.ok === false) respond(msg.id, false, undefined, res.error)
+        else respond(msg.id, true, res?.result ?? res)
+        break
+      }
+
       default:
         respond(msg.id, false, undefined, `Unknown bridge op: ${msg.op}`)
     }

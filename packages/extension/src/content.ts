@@ -10,6 +10,7 @@ import { type BridgePush, newRequestId, PUSH, REQ, RES } from './bridgeProtocol.
 export class ContentScriptBridge {
   private instance?: DrDebug
   private llmClient = new BridgeLLMClient()
+  private pendingBridgeCleanups: Set<() => void> = new Set()
 
   public init(): void {
     if (typeof window === 'undefined' || this.instance) return
@@ -88,6 +89,65 @@ export class ContentScriptBridge {
 
       window.addEventListener('message', onMessage)
       window.postMessage({ source: REQ, id, op: 'DOCKER_FETCH', payload: { endpoint, params } }, '*')
+    })
+  }
+
+  private async proxyMcpFetch(
+    path: string,
+    init?: { method?: string; body?: any; timeoutMs?: number }
+  ): Promise<any> {
+    return new Promise((resolve) => {
+      const id = newRequestId()
+      const bridgeTimeout = (init?.timeoutMs ?? 15000) + 5000
+      const cleanup = () => {
+        clearTimeout(timer)
+        window.removeEventListener('message', onMessage)
+        this.pendingBridgeCleanups.delete(cleanup)
+      }
+      const timer = setTimeout(() => {
+        cleanup()
+        resolve(null)
+      }, bridgeTimeout)
+
+      const onMessage = (event: MessageEvent) => {
+        if (event.source !== window) return
+        const data = event.data
+        if (!data || data.source !== RES || data.id !== id) return
+        cleanup()
+        resolve(data.ok ? data.result : null)
+      }
+
+      this.pendingBridgeCleanups.add(cleanup)
+      window.addEventListener('message', onMessage)
+      window.postMessage({ source: REQ, id, op: 'MCP_FETCH', payload: { path, init } }, '*')
+    })
+  }
+
+  private async requestExecuteCommand(command: any): Promise<any> {
+    return new Promise((resolve) => {
+      const id = newRequestId()
+      const bridgeTimeout = Math.max(5000, (Number(command?.timeoutMs) || 15000) + 2000)
+      const cleanup = () => {
+        clearTimeout(timer)
+        window.removeEventListener('message', onMessage)
+        this.pendingBridgeCleanups.delete(cleanup)
+      }
+      const timer = setTimeout(() => {
+        cleanup()
+        resolve({ ok: false, error: 'Extension bridge timed out executing command' })
+      }, bridgeTimeout)
+
+      const onMessage = (event: MessageEvent) => {
+        if (event.source !== window) return
+        const data = event.data
+        if (!data || data.source !== RES || data.id !== id) return
+        cleanup()
+        resolve(data.ok ? data.result : { ok: false, error: data.error || 'Command bridge failed' })
+      }
+
+      this.pendingBridgeCleanups.add(cleanup)
+      window.addEventListener('message', onMessage)
+      window.postMessage({ source: REQ, id, op: 'EXECUTE_MCP_COMMAND', payload: { command } }, '*')
     })
   }
 
@@ -223,6 +283,8 @@ export class ContentScriptBridge {
       enableUI: true,
       enableMCP: true,
       llmClient: this.llmClient,
+      mcpProxyFetch: (path, init) => this.proxyMcpFetch(path, init),
+      onExecuteMCPCommand: (command) => this.requestExecuteCommand(command),
       onSaveSettings: (settings) => {
         void this.llmClient.saveSettings(settings)
       },
@@ -242,6 +304,9 @@ export class ContentScriptBridge {
   }
 
   public destroy(): void {
+    for (const cleanup of Array.from(this.pendingBridgeCleanups)) {
+      cleanup()
+    }
     this.instance?.destroy()
     this.instance = undefined
   }

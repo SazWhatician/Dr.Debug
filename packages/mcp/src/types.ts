@@ -76,3 +76,24 @@ export interface DockerLogEntry {
   level: LogLevel
 }
 
+export interface BrowserCommand {
+  commandId: string
+  tabId: string
+  type: 'EVAL' | 'INSPECT' | 'QUERY_DOM' | 'GET_STATE'
+  code?: string
+  expression?: string
+  selector?: string
+  timeoutMs?: number
+  createdAt: number
+}
+
+export interface BrowserCommandResult {
+  commandId: string
+  tabId: string
+  ok: boolean
+  result?: unknown
+  error?: string
+  executionMode?: 'scripting-main' | 'csp-safe-inspector' | 'page-eval'
+  durationMs?: number
+}
+

@@ -417,6 +417,187 @@ export class BackgroundWorker {
         return true
       }
 
+      case 'DR_DEBUG_MCP_FETCH': {
+        ;(async () => {
+          const { path, init } = message.payload || {}
+          // Allowlist only MCP daemon telemetry/command paths to prevent SSRF from hostile pages
+          const allowed =
+            typeof path === 'string' &&
+            (path.startsWith('/telemetry') || path.startsWith('/commands') || path.startsWith('/command-result'))
+          if (!allowed) {
+            sendResponse({ ok: false, error: 'Blocked MCP proxy path' })
+            return
+          }
+
+          let port = 9229
+          if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+            const stored = await new Promise<any>((resolve) =>
+              chrome.storage.local.get(['mcpPort'], (items: any) => resolve(items || {}))
+            )
+            if (stored?.mcpPort) port = Number(stored.mcpPort) || 9229
+          }
+
+          const controller = new AbortController()
+          const timer = setTimeout(() => controller.abort(), init?.timeoutMs ?? 20000)
+          try {
+            const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+              method: init?.method || 'GET',
+              headers: init?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+              body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+              signal: controller.signal
+            })
+            const json = res.ok ? await res.json().catch(() => null) : null
+            sendResponse({ ok: res.ok, result: json })
+          } catch (err: any) {
+            sendResponse({ ok: false, error: err?.message || 'MCP daemon unreachable' })
+          } finally {
+            clearTimeout(timer)
+          }
+        })()
+        return true
+      }
+
+      case 'DR_DEBUG_EXECUTE_MCP_COMMAND': {
+        ;(async () => {
+          const chromeTabId = sender.tab?.id || message.tabId
+          const command = message.payload?.command
+          if (!chromeTabId || !command) {
+            sendResponse({ ok: false, error: 'Missing active tab ID or command' })
+            return
+          }
+          if (typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
+            sendResponse({ ok: false, error: 'chrome.scripting API unavailable' })
+            return
+          }
+
+          try {
+            const results = await chrome.scripting.executeScript({
+              target: { tabId: chromeTabId },
+              world: 'MAIN',
+              args: [command],
+              // Self-contained function (no outer closures) because Chrome serializes func.toString()
+              func: async (cmd: any) => {
+                const safeSerialize = (val: any, depth = 0, seen = new WeakSet()): any => {
+                  if (val === null || val === undefined) return val
+                  const t = typeof val
+                  if (t === 'string' || t === 'number' || t === 'boolean') return val
+                  if (t === 'bigint') return `${val.toString()}n`
+                  if (t === 'symbol' || t === 'function') return `[${t}: ${val.name || 'anonymous'}]`
+                  if (val instanceof Error) return { name: val.name, message: val.message, stack: val.stack }
+                  if (val instanceof Element) {
+                    return {
+                      tag: val.tagName.toLowerCase(),
+                      id: val.id || undefined,
+                      className: typeof val.className === 'string' ? val.className : undefined,
+                      text: (val.textContent || '').trim().slice(0, 200),
+                      rect: (() => {
+                        const r = val.getBoundingClientRect()
+                        return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
+                      })()
+                    }
+                  }
+                  if (depth >= 4) return `[MaxDepth ${Object.prototype.toString.call(val)}]`
+                  if (typeof val === 'object') {
+                    if (seen.has(val)) return '[Circular]'
+                    seen.add(val)
+                    if (Array.isArray(val)) return val.slice(0, 50).map((item) => safeSerialize(item, depth + 1, seen))
+                    const out: Record<string, any> = {}
+                    for (const key of Object.keys(val).slice(0, 50)) {
+                      try {
+                        out[key] = safeSerialize(val[key], depth + 1, seen)
+                      } catch (e: any) {
+                        out[key] = `[Unreadable: ${e?.message || 'error'}]`
+                      }
+                    }
+                    return out
+                  }
+                  return String(val)
+                }
+
+                // CSP-safe structured inspector (works on strict CSP sites without 'unsafe-eval')
+                const runCspSafeInspector = (rawExpr: string): { matched: boolean; value?: any } => {
+                  const expr = rawExpr.trim()
+                  const qsMatch = expr.match(/^document\.(querySelector|querySelectorAll)\(\s*(['"`])(.+?)\2\s*\)$/)
+                  if (qsMatch) {
+                    const [, method, , selector] = qsMatch
+                    const found =
+                      method === 'querySelector'
+                        ? document.querySelector(selector)
+                        : Array.from(document.querySelectorAll(selector)).slice(0, 30)
+                    return { matched: true, value: safeSerialize(found) }
+                  }
+                  if (/^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*|\[\d+\])*$/.test(expr)) {
+                    const tokens = expr.replace(/^(window|globalThis)\./, '').split(/\.|\[(\d+)\]/).filter(Boolean)
+                    let cur: any = window
+                    for (const tok of tokens) {
+                      if (cur == null) break
+                      cur = cur[tok]
+                    }
+                    return { matched: true, value: safeSerialize(cur) }
+                  }
+                  return { matched: false }
+                }
+
+                if (cmd.type === 'GET_STATE') {
+                  const dbg = (window as any).__DR_DEBUG__
+                  return {
+                    ok: true,
+                    result: dbg ? dbg.getController().getSnapshot() : null,
+                    executionMode: 'csp-safe-inspector'
+                  }
+                }
+
+                if (cmd.type === 'QUERY_DOM' && cmd.selector) {
+                  const nodes = Array.from(document.querySelectorAll(cmd.selector)).slice(0, 30)
+                  return { ok: true, result: safeSerialize(nodes), executionMode: 'csp-safe-inspector' }
+                }
+
+                const code = String(cmd.code || cmd.expression || '').trim()
+                if (cmd.type === 'INSPECT') {
+                  const inspected = runCspSafeInspector(code)
+                  if (inspected.matched) {
+                    return { ok: true, result: inspected.value, executionMode: 'csp-safe-inspector' }
+                  }
+                }
+
+                // Primary path: full JS evaluation in MAIN world
+                try {
+                  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+                  let fn: Function
+                  try {
+                    fn = new AsyncFunction(`return (${code})`)
+                  } catch {
+                    fn = new AsyncFunction(code)
+                  }
+                  const raw = await fn()
+                  return { ok: true, result: safeSerialize(raw), executionMode: 'scripting-main' }
+                } catch (err: any) {
+                  const msg = err?.message || String(err)
+                  if (/EvalError|Content Security Policy|unsafe-eval/i.test(msg)) {
+                    const fallback = runCspSafeInspector(code)
+                    if (fallback.matched) {
+                      return { ok: true, result: fallback.value, executionMode: 'csp-safe-inspector' }
+                    }
+                    return {
+                      ok: false,
+                      error: `Page CSP blocks arbitrary eval (${msg}). Use type: "QUERY_DOM", "GET_STATE", or a dot-path expression with type: "INSPECT".`,
+                      executionMode: 'csp-safe-inspector'
+                    }
+                  }
+                  return { ok: false, error: msg, executionMode: 'scripting-main' }
+                }
+              }
+            })
+
+            const outcome = results?.[0]?.result
+            sendResponse({ ok: true, result: outcome || { ok: false, error: 'Empty executeScript result' } })
+          } catch (err: any) {
+            sendResponse({ ok: false, error: err?.message || 'chrome.scripting.executeScript failed' })
+          }
+        })()
+        return true
+      }
+
       default:
 
         sendResponse({ status: 'unhandled_type', type: message.type })
